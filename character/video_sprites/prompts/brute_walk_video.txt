@@ -1,0 +1,9 @@
+Use your image_to_video tool to generate a 6-second video from a source image.
+SOURCE IMAGE (frame 1): C:\godot\template-2d-side-scrolling-zombie\character\zombie_brute_side_right.png
+(A massive hulking BRUTE zombie: enormous bulky muscular body, decayed muted greenish-gray skin, very broad shoulders, small head with sunken eyes, torn dark-gray tank top over a huge torso, heavy torn dark pants, enormous clawed hands, about 1.5x normal size, slow and heavy. Flat bright green screen background.)
+
+VIDEO PROMPT for image_to_video: Side view of the zombie brute WALKING IN PLACE with a slow ponderous heavy shamble, facing right, full body visible head to toe, on a flat solid bright green screen background (#00FF00), NO scenery or environment at all, static locked camera with zero camera movement, the character stays centered in frame and exactly the same size throughout the whole clip, clean anime style with thin outlines, slow heavy shambling walk cycle with ponderous footsteps, huge body swaying, one enormous arm swinging.
+
+DURATION: 6 seconds.
+After the video is generated, save or move the video file to this EXACT absolute path: C:\godot\template-2d-side-scrolling-zombie\character\video_sprites\zombie_brute_walk.mp4
+Then reply with ONLY the absolute file path of the saved video file. Do not explain.

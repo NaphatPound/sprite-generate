@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sprite Studio — Character Animation Workflow</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">🎮</span>
+      <div>
+        <h1>Sprite Studio</h1>
+        <p id="blurb">สร้างตัวละคร วิดีโอ และสไปรต์ชีตในที่เดียว</p>
+      </div>
+    </div>
+
+    <nav class="seg view-toggle" id="viewToggle" aria-label="มุมมอง">
+      <button data-view="gallery" class="active">🖼️ แกลเลอรี</button>
+      <button data-view="graph">🔀 Node Graph</button>
+    </nav>
+
+    <select id="charSelect" class="char-select" title="เลือกตัวละคร"></select>
+    <button id="jobsBtn" class="ctl jobs-button" title="ดูสถานะงานสร้าง">
+      <span class="spinner-mini" aria-hidden="true"></span> งานสร้าง <span id="jobBadge" hidden>0</span>
+    </button>
+    <button id="genBtn" class="ctl primary" title="สร้างแอนิเมชันจากภาพตัวอย่าง">＋ สร้างชุดแอนิเมชัน</button>
+  </header>
+
+  <main id="galleryView" class="view active">
+    <aside class="sidebar">
+      <h3>แอนิเมชัน</h3>
+      <div id="animList" class="anim-list"></div>
+
+      <h3>รูปอ้างอิง</h3>
+      <div id="refList" class="ref-list"></div>
+    </aside>
+
+    <section class="stage">
+      <div class="stage-header">
+        <div class="stage-title">
+          <h2 id="playerTitle">—</h2>
+          <span id="playerPath" class="muted"></span>
+        </div>
+        <div class="stage-meta" id="playerMeta"></div>
+      </div>
+
+      <div class="canvas-wrap bg-checker" id="canvasWrap">
+        <div class="checker" id="stageBg"></div>
+        <div class="stage-center">
+          <canvas id="stage" width="464" height="640"></canvas>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button id="playBtn" class="ctl primary">▶ เล่น</button>
+        <button id="prevBtn" class="ctl" title="เฟรมก่อนหน้า">⏮</button>
+        <button id="nextBtn" class="ctl" title="เฟรมถัดไป">⏭</button>
+
+        <label class="ctl-label">เฟรม
+          <input type="range" id="frameScrub" min="0" max="7" value="0" />
+          <span id="frameLabel" class="num">0/8</span>
+        </label>
+
+        <label class="ctl-label">FPS
+          <input type="range" id="fpsScrub" min="1" max="30" value="10" />
+          <span id="fpsLabel" class="num">10</span>
+        </label>
+
+        <label class="ctl-label">ซูม
+          <input type="range" id="zoomScrub" min="50" max="300" value="100" />
+          <span id="zoomLabel" class="num">100%</span>
+        </label>
+
+        <label class="check"><input type="checkbox" id="loopChk" checked /> วนซ้ำ</label>
+        <label class="check"><input type="checkbox" id="gridChk" /> ดูสไปรต์ชีต</label>
+
+        <div class="seg bg-toggle" id="bgToggle">
+          <button data-bg="checker" class="active">▦ Checker</button>
+          <button data-bg="dark">⬛ ดำ</button>
+          <button data-bg="light">⬜ ขาว</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <main id="graphView" class="view">
+    <div class="graph-toolbar">
+      <span class="muted">ลาก node เพื่อจัดตำแหน่ง · ลากพื้นที่ว่างเพื่อเลื่อน · หมุนล้อเพื่อซูม · คลิก node เพื่อเปิดดูแอนิเมชัน</span>
+      <div class="seg">
+        <button id="resetLayout">⟳ จัดใหม่</button>
+        <button id="fitGraph">⛶ พอดีจอ</button>
+        <button id="connectMode">🔗 เชื่อม (ปิด)</button>
+      </div>
+    </div>
+    <div class="graph-scroll" id="graphScroll">
+      <div class="graph-world" id="graphWorld">
+        <svg id="edges" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div id="nodes"></div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="hint">
+    <span id="statusBar" aria-live="polite">พร้อมใช้งาน</span>
+    <span class="muted">ทุกวิดีโอที่สร้างเสร็จจะถูกแปลงเป็นสไปรต์ชีตอัตโนมัติ</span>
+  </footer>
+
+  <div class="modal-overlay" id="genModal" hidden>
+    <section class="modal modal-workflow" role="dialog" aria-modal="true" aria-labelledby="workflowTitle">
+      <div class="modal-header">
+        <div>
+          <h3 id="workflowTitle">สร้างชุดแอนิเมชัน</h3>
+          <p>ใช้ภาพตัวอย่างหนึ่งภาพ แล้วสร้างหลายแอนิเมชันพร้อมกันได้</p>
+        </div>
+        <button id="genClose" class="icon-button" type="button" aria-label="ปิด">×</button>
+      </div>
+
+      <ol class="workflow-steps" aria-label="ขั้นตอน">
+        <li><span>1</span> เลือกรูปอ้างอิง</li>
+        <li><span>2</span> เตรียมท่าด้านข้างพื้นหลังเขียว</li>
+        <li><span>3</span> สร้างวิดีโอหลายท่าพร้อมกัน</li>
+        <li><span>4</span> ได้สไปรต์ชีตและพรีวิวทันที</li>
+      </ol>
+
+      <div class="workflow-grid">
+        <section class="workflow-card">
+          <div class="card-heading">
+            <span class="step-number">1</span>
+            <div><h4>ตัวละครและภาพอ้างอิง</h4><p>ระบบจะเก็บภาพต้นฉบับไว้ในโปรเจกต์</p></div>
+          </div>
+
+          <label class="field-label" for="batchChar">ชื่อตัวละคร</label>
+          <input id="batchChar" list="charList" placeholder="my_hero" autocomplete="off" />
+          <datalist id="charList"></datalist>
+
+          <div class="source-tabs" id="sourceTabs" role="tablist">
+            <button type="button" data-source="upload" class="active">อัปโหลดรูป</button>
+            <button type="button" data-source="pose">ท่าในโปรเจกต์</button>
+            <button type="button" data-source="path">พาธในโปรเจกต์</button>
+            <button type="button" data-source="text">บรรยายตัวละคร</button>
+          </div>
+
+          <div id="sourceUploadPane" class="source-pane">
+            <input id="sourceFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+            <button type="button" class="drop-zone" id="sourcePick">
+              <span class="drop-icon">↥</span>
+              <strong>เลือกรูปตัวอย่าง</strong>
+              <small>PNG, JPG, WebP หรือ GIF · ไม่เกิน 20 MB</small>
+            </button>
+            <span id="sourceFileName" class="file-name muted"></span>
+          </div>
+
+          <div id="sourcePosePane" class="source-pane" hidden>
+            <p class="inline-help">ใช้ <code>character/&lt;ชื่อตัวละคร&gt;_side_right.png</code> เป็นภาพอ้างอิง</p>
+          </div>
+
+          <div id="sourcePathPane" class="source-pane" hidden>
+            <label class="field-label" for="sourcePath">พาธสัมพัทธ์จากรากโปรเจกต์</label>
+            <input id="sourcePath" placeholder="character/my_reference.png" autocomplete="off" />
+          </div>
+
+          <div id="sourceTextPane" class="source-pane" hidden>
+            <label class="field-label" for="sourceText">คำอธิบายตัวละคร</label>
+            <textarea id="sourceText" rows="4" placeholder="นักรบหญิงผมสั้น เสื้อแจ็กเก็ตสีแดง ถือดาบ..." ></textarea>
+          </div>
+
+          <div class="source-preview" id="sourcePreview" hidden>
+            <img id="sourcePreviewImage" alt="ตัวอย่างภาพที่อัปโหลด" />
+            <span>ตัวอย่างภาพต้นฉบับ</span>
+          </div>
+
+          <label class="prepare-toggle" id="prepareWrap">
+            <input id="prepareChk" type="checkbox" checked />
+            <span><strong>เตรียมภาพก่อนสร้าง</strong><small>ทำให้เป็นท่าด้านข้างหันขวา เต็มตัว และพื้นหลังสีเขียว #00FF00</small></span>
+          </label>
+        </section>
+
+        <section class="workflow-card">
+          <div class="card-heading">
+            <span class="step-number">2</span>
+            <div><h4>รายการแอนิเมชัน</h4><p>ตั้งชื่อและบอกท่าทางของแต่ละวิดีโอ</p></div>
+          </div>
+
+          <div id="batchRows" class="batch-rows"></div>
+          <button id="addAnimRow" type="button" class="ctl add-row">＋ เพิ่มแอนิเมชัน</button>
+
+          <div class="batch-settings">
+            <label class="field-label" for="batchDuration">ความยาววิดีโอสำหรับแต่ละท่า</label>
+            <select id="batchDuration">
+              <option value="6">6 วินาที (แนะนำ)</option>
+              <option value="10">10 วินาที</option>
+            </select>
+            <p class="inline-help">ชื่อที่มีช่องว่างจะถูกบันทึกเป็นขีดกลาง เช่น <code>heavy-attack</code></p>
+          </div>
+        </section>
+      </div>
+
+      <div id="batchStatus" class="gen-status" aria-live="polite"></div>
+      <div class="modal-actions">
+        <button id="batchSubmit" class="ctl primary">เริ่มสร้างพร้อมกัน</button>
+        <button id="genCloseSecondary" class="ctl" type="button">ปิด</button>
+      </div>
+    </section>
+  </div>
+
+  <aside id="jobsPanel" class="jobs-panel" aria-label="สถานะงานสร้าง" hidden>
+    <div class="jobs-header">
+      <div>
+        <h3>งานสร้าง</h3>
+        <p id="jobsSummary">ยังไม่มีงานที่กำลังทำ</p>
+      </div>
+      <button id="jobsClose" class="icon-button" type="button" aria-label="ปิด">×</button>
+    </div>
+    <div id="jobsList" class="jobs-list"></div>
+  </aside>
+
+  <script src="manifest.js"></script>
+  <script src="app.js"></script>
+  <script src="generate.js"></script>
+</body>
+</html>

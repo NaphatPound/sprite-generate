@@ -1,0 +1,5 @@
+TASK: Use your image generation tool to create a SINGLE full-body illustration of a zombie BRUTE in a 3/4 angle SIDE view, FACING RIGHT (oriented toward the right edge). Character: a massive hulking brute zombie — enormous bulky muscular body, decayed muted greenish-gray skin, very broad shoulders, small head with sunken eyes, torn dark-gray tank top stretched tight over a huge torso, heavy torn dark pants, enormous clawed hands, intimidating size about 1.5x a normal person, slow and heavy. Relaxed standing pose, full body head to toe, centered. Anime-inspired, clean thin black outlines, soft gradient shading, high quality. Flat solid bright green screen background (#00FF00) for chroma-key removal.
+
+Save the generated image as a PNG to this exact absolute path:
+C:\godot\template-2d-side-scrolling-zombie\character\zombie_brute_side_right.png
+After saving, reply with ONLY the absolute file path. Do not explain.

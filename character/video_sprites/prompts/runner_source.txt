@@ -1,0 +1,5 @@
+TASK: Use your image generation tool to create a SINGLE full-body illustration of a zombie RUNNER in a 3/4 angle SIDE view, FACING RIGHT (oriented toward the right edge). Character: an emaciated fast runner zombie — thin gaunt body, decayed muted greenish-gray skin, sunken hollow eyes, torn dirty red sports jersey and black athletic shorts, bare feet, one arm with elongated clawed fingers reaching forward, mouth gaping showing teeth, lean predatory sprinter build, hunched forward. Relaxed standing pose, full body head to toe, centered. Anime-inspired, clean thin black outlines, soft gradient shading, high quality. Flat solid bright green screen background (#00FF00) for chroma-key removal.
+
+Save the generated image as a PNG to this exact absolute path:
+C:\godot\template-2d-side-scrolling-zombie\character\zombie_runner_side_right.png
+After saving, reply with ONLY the absolute file path. Do not explain.

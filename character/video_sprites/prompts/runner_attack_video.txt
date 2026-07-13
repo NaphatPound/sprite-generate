@@ -1,0 +1,9 @@
+Use your image_to_video tool to generate a 6-second video from a source image.
+SOURCE IMAGE (frame 1): C:\godot\template-2d-side-scrolling-zombie\character\zombie_runner_side_right.png
+(An emaciated fast RUNNER zombie: thin gaunt body, decayed muted greenish-gray skin, sunken hollow eyes, torn dirty red sports jersey and black athletic shorts, bare feet, elongated clawed fingers, gaping mouth, lean predatory build, hunched. Flat bright green screen background.)
+
+VIDEO PROMPT for image_to_video: Side view of the zombie runner ATTACKING WITH A LUNGING CLAW SWIPE, facing right, full body visible head to toe, on a flat solid bright green screen background (#00FF00), NO scenery or environment at all, static locked camera with zero camera movement, the character stays centered in frame and exactly the same size throughout the whole clip, clean anime style with thin outlines, it winds the clawed arm back then lunges and swipes the reaching arm toward the right, then recoils to its hunched stance, repeating.
+
+DURATION: 6 seconds.
+After the video is generated, save or move the video file to this EXACT absolute path: C:\godot\template-2d-side-scrolling-zombie\character\video_sprites\zombie_runner_attack.mp4
+Then reply with ONLY the absolute file path of the saved video file. Do not explain.
