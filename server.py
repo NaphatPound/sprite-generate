@@ -6,28 +6,43 @@ all requested animation videos at the same time.  Each completed video is
 immediately sliced into a transparent sprite sheet for the gallery and graph.
 """
 import base64
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+from PIL import Image
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CHAR_DIR = os.path.join(ROOT, "character")
 VS_DIR = os.path.join(CHAR_DIR, "video_sprites")
 sys.path.insert(0, VS_DIR)
 from slice_all import GRID, slice_one  # noqa: E402
+from video_to_spritesheet import enhance_frame, key_green, resize_rgba_premultiplied  # noqa: E402
 
-HOST, PORT = "127.0.0.1", 8000
+HOST = os.environ.get("SPRITE_STUDIO_HOST", "127.0.0.1")
+try:
+    PORT = int(os.environ.get("SPRITE_STUDIO_PORT", "8001"))
+except ValueError:
+    PORT = 8001
+if not 1 <= PORT <= 65535:
+    PORT = 8001
 GROK = shutil.which("grok") or r"C:/Users/napha/.grok/bin/grok.exe"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_BATCH_ANIMATIONS = 16
+MAX_STUDIO_FRAMES = 96
+MAX_STUDIO_OUTPUT_PIXELS = 64 * 1024 * 1024
+MAX_STUDIO_OUTPUT_DIMENSION = 16384
+MAX_IMPORTED_FRAMES = 4096
 
 ACTIONS = {
     "idle": "idling in place with subtle breathing and a small body sway",
@@ -107,6 +122,237 @@ def catalog():
     return {"characters": characters, "animations": list(ACTIONS)}
 
 
+def video_for(char, animation):
+    """Return the convention-named animation video when it exists."""
+    path = os.path.join(VS_DIR, "{}_{}.mp4".format(char, animation))
+    return path if os.path.isfile(path) else None
+
+
+def rate_value(value):
+    try:
+        parts = str(value or "0").split("/", 1)
+        return float(parts[0]) / float(parts[1]) if len(parts) == 2 else float(parts[0])
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def video_metadata(video):
+    """Read exact stream timing information used by Frame Studio."""
+    output = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+        "-show_entries",
+        "stream=avg_frame_rate,r_frame_rate,nb_frames,nb_read_frames,width,height,duration:format=duration",
+        "-of", "json", video,
+    ], text=True)
+    data = json.loads(output)
+    stream = (data.get("streams") or [{}])[0]
+    fps = rate_value(stream.get("avg_frame_rate")) or rate_value(stream.get("r_frame_rate"))
+    duration = float(stream.get("duration") or (data.get("format") or {}).get("duration") or 0)
+    counted = stream.get("nb_read_frames") or stream.get("nb_frames")
+    try:
+        total_frames = int(counted)
+    except (TypeError, ValueError):
+        total_frames = int(round(duration * fps))
+    if not fps or not duration or total_frames < 1:
+        raise RuntimeError("Could not read video frame timing.")
+    return {
+        "duration": duration, "fps": fps, "total_frames": total_frames,
+        "width": int(stream.get("width") or 0), "height": int(stream.get("height") or 0),
+    }
+
+
+def studio_frame_indices(data, metadata):
+    """Normalize manual frames, multiple ranges, or one every-N-frame interval."""
+    total = metadata["total_frames"]
+    supplied = data.get("frames")
+    if isinstance(supplied, list):
+        try:
+            frames = [int(value) for value in supplied]
+        except (TypeError, ValueError):
+            raise ValueError("Frame selections must be whole numbers.")
+    elif isinstance(data.get("ranges"), list):
+        supplied_ranges = data["ranges"]
+        if not supplied_ranges:
+            raise ValueError("Select at least one frame range.")
+        frames = []
+        seen = set()
+        for item in supplied_ranges:
+            if not isinstance(item, dict):
+                raise ValueError("Each frame range must contain a start and end frame.")
+            try:
+                start = int(item.get("start_frame"))
+                end = int(item.get("end_frame"))
+                every = max(1, int(item.get("every") or 1))
+            except (TypeError, ValueError):
+                raise ValueError("A frame range is invalid.")
+            if start < 0 or end >= total:
+                raise ValueError("A frame range is outside this video's range.")
+            if start > end:
+                raise ValueError("A frame range must start before it ends.")
+            for value in range(start, end + 1, every):
+                if value not in seen:
+                    seen.add(value)
+                    frames.append(value)
+    else:
+        try:
+            every = max(1, int(data.get("every") or 1))
+            start = max(0, int(data.get("start_frame") or 0))
+            end_value = data.get("end_frame")
+            end = total - 1 if end_value in (None, "") else min(total - 1, int(end_value))
+        except (TypeError, ValueError):
+            raise ValueError("The frame interval is invalid.")
+        frames = list(range(start, end + 1, every))
+    if not frames:
+        raise ValueError("Select at least one frame.")
+    if len(frames) > MAX_STUDIO_FRAMES:
+        raise ValueError("Frame Studio supports at most {} selected frames per sheet.".format(MAX_STUDIO_FRAMES))
+    if any(value < 0 or value >= total for value in frames):
+        raise ValueError("A selected frame is outside this video's range.")
+    return frames
+
+
+def studio_quality(data, metadata, frame_count, cols):
+    """Validate output-quality options and reject impractically large sheets."""
+    matte = str(data.get("matte") or "balanced")
+    sharpen = str(data.get("sharpen") or "gentle")
+    try:
+        scale = int(data.get("scale") or 1)
+    except (TypeError, ValueError):
+        scale = 1
+    if matte not in ("balanced", "preserve", "pixel"):
+        raise ValueError("Unknown edge-quality preset.")
+    if sharpen not in ("none", "gentle", "crisp"):
+        raise ValueError("Unknown sharpening preset.")
+    if scale not in (1, 2, 4):
+        raise ValueError("Enhancement scale must be 1, 2, or 4.")
+
+    rows = (frame_count + cols - 1) // cols
+    width = metadata["width"] * scale * cols
+    height = metadata["height"] * scale * rows
+    pixels = width * height
+    if (width > MAX_STUDIO_OUTPUT_DIMENSION or height > MAX_STUDIO_OUTPUT_DIMENSION
+            or pixels > MAX_STUDIO_OUTPUT_PIXELS):
+        raise ValueError(
+            "ผลลัพธ์ {}×{} px ใหญ่เกินไป กรุณาลดจำนวนเฟรม คอลัมน์ หรือระดับการขยายภาพ."
+            .format(width, height)
+        )
+    return {"matte": matte, "scale": scale, "sharpen": sharpen,
+            "estimated_width": width, "estimated_height": height}
+
+
+def extract_frame_indices(video, indices, output_dir):
+    """Extract unique exact video frame indices in source order with one ffmpeg pass."""
+    unique = sorted(set(indices))
+    expression = "+".join("eq(n\\,{})".format(index) for index in unique)
+    pattern = os.path.join(output_dir, "source_%04d.png")
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error", "-i", video,
+        "-vf", "select={}".format(expression), "-fps_mode", "vfr",
+        "-start_number", "0", pattern,
+    ], check=True)
+    files = sorted(
+        os.path.join(output_dir, name) for name in os.listdir(output_dir)
+        if name.startswith("source_") and name.endswith(".png")
+    )
+    if len(files) != len(unique):
+        raise RuntimeError("ffmpeg extracted {} of {} selected frames.".format(len(files), len(unique)))
+    return dict(zip(unique, files))
+
+
+def studio_previews(video, indices, remove_green=False, matte="balanced"):
+    """Return compact exact-frame previews from one ffmpeg extraction pass."""
+    with tempfile.TemporaryDirectory(prefix="sprite-studio-preview-") as workspace:
+        sources = extract_frame_indices(video, indices, workspace)
+        previews = {}
+        for index, path in sources.items():
+            with Image.open(path) as source:
+                image = source.convert("RGBA" if remove_green else "RGB")
+            if remove_green:
+                image = key_green(image, matte=matte)
+                ratio = min(1.0, 240 / image.width, 150 / image.height)
+                size = (max(1, round(image.width * ratio)), max(1, round(image.height * ratio)))
+                if size != image.size:
+                    image = resize_rgba_premultiplied(image, size)
+                preview = Image.new("RGBA", (240, 150), (0, 0, 0, 0))
+                preview.alpha_composite(image, ((240 - image.width) // 2, (150 - image.height) // 2))
+                image_format, mime = "PNG", "image/png"
+            else:
+                image.thumbnail((240, 150), Image.Resampling.LANCZOS)
+                preview = Image.new("RGB", (240, 150), (8, 12, 9))
+                preview.paste(image, ((240 - image.width) // 2, (150 - image.height) // 2))
+                image_format, mime = "JPEG", "image/jpeg"
+            encoded = io.BytesIO()
+            if image_format == "PNG":
+                preview.save(encoded, image_format, optimize=True)
+            else:
+                preview.save(encoded, image_format, quality=76, optimize=True)
+            previews[str(index)] = "data:{};base64,".format(mime) + base64.b64encode(encoded.getvalue()).decode("ascii")
+        return previews
+
+
+def render_studio_sheet(char, animation, video, indices, cols, remove_green=True,
+                        matte="balanced", scale=1, sharpen="gentle"):
+    """Extract, order, edit, and publish a custom sprite sheet."""
+    frames_root = os.path.join(VS_DIR, "frames")
+    sheets_dir = os.path.join(VS_DIR, "sheets")
+    os.makedirs(frames_root, exist_ok=True)
+    os.makedirs(sheets_dir, exist_ok=True)
+    stem = "{}_{}".format(char, animation)
+    workspace = tempfile.mkdtemp(prefix=".studio-{}-".format(stem), dir=frames_root)
+    try:
+        sources = extract_frame_indices(video, indices, workspace)
+        cached = {}
+        for index, path in sources.items():
+            with Image.open(path) as source:
+                image = source.convert("RGBA")
+            if remove_green:
+                image = key_green(image, matte=matte)
+            cached[index] = enhance_frame(image, scale=scale, sharpen=sharpen)
+
+        # Reuse processed images directly. Duplicated frame selections may share
+        # one immutable image, avoiding a second full-sheet worth of RGBA memory.
+        images = [cached[index] for index in indices]
+        width = max(image.width for image in images)
+        height = max(image.height for image in images)
+        cols = max(1, min(int(cols), len(images)))
+        rows = (len(images) + cols - 1) // cols
+        sheet = Image.new("RGBA", (width * cols, height * rows), (0, 0, 0, 0))
+        rendered_dir = os.path.join(workspace, "rendered")
+        os.makedirs(rendered_dir, exist_ok=True)
+        for position, image in enumerate(images):
+            x = (position % cols) * width + (width - image.width) // 2
+            y = (position // cols) * height + (height - image.height)
+            sheet.alpha_composite(image, (x, y))
+            image.save(os.path.join(rendered_dir, "frame_{:03d}.png".format(position + 1)))
+
+        filename = "{}_{}_{}x{}_sheet.png".format(stem, len(images), cols, rows)
+        staged_sheet = os.path.join(workspace, filename)
+        sheet.save(staged_sheet)
+        output = os.path.join(sheets_dir, filename)
+        final_frames = os.path.join(frames_root, stem)
+        with lock:
+            os.makedirs(final_frames, exist_ok=True)
+            for old in os.listdir(final_frames):
+                if old.lower().endswith(".png"):
+                    os.remove(os.path.join(final_frames, old))
+            for name in sorted(os.listdir(rendered_dir)):
+                os.replace(os.path.join(rendered_dir, name), os.path.join(final_frames, name))
+            os.replace(staged_sheet, output)
+            old_pattern = re.compile(r"^{}_\d+_\d+x\d+_sheet\.png$".format(re.escape(stem)), re.I)
+            for old in os.listdir(sheets_dir):
+                old_path = os.path.join(sheets_dir, old)
+                if old != filename and old_pattern.match(old) and os.path.isfile(old_path):
+                    os.remove(old_path)
+        return {
+            "sheet": rel(output), "video": rel(video), "frames": len(images),
+            "cols": cols, "rows": rows, "selected_frames": indices,
+            "width": sheet.width, "height": sheet.height,
+            "matte": matte if remove_green else "off", "scale": scale, "sharpen": sharpen,
+        }
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
 def write_log(collection, item_id, message):
     with lock:
         item = collection.get(item_id)
@@ -155,23 +401,46 @@ def public_job(job):
     return result
 
 
+def _batch_counts_locked(batch):
+    counts = {"queued": 0, "working": 0, "done": 0, "error": 0}
+    children = []
+    for job_id in batch["job_ids"]:
+        job = jobs.get(job_id)
+        if not job:
+            continue
+        children.append(public_job(job))
+        status = job.get("status")
+        if status in ("done", "error", "queued"):
+            counts[status] += 1
+        else:
+            counts["working"] += 1
+    return children, counts
+
+
+def _finalize_batch_locked(batch):
+    """Finalize a batch as soon as every expected child reaches a terminal state."""
+    children, counts = _batch_counts_locked(batch)
+    if (batch["status"] == "generating" and len(children) == batch["total"]
+            and batch["total"] and counts["done"] + counts["error"] == batch["total"]):
+        batch["status"] = "done" if not counts["error"] else "done_with_errors"
+        batch["finished"] = batch["finished"] or time.time()
+    return children, counts
+
+
+def finalize_batch(batch_id):
+    with lock:
+        batch = batches.get(batch_id)
+        if batch:
+            _finalize_batch_locked(batch)
+
+
 def snapshot(batch_id):
     with lock:
         batch = batches.get(batch_id)
         if not batch:
             return None
-        children = [public_job(jobs[job_id]) for job_id in batch["job_ids"] if job_id in jobs]
-        counts = {"queued": 0, "working": 0, "done": 0, "error": 0}
-        for child in children:
-            if child["status"] in ("done", "error", "queued"):
-                counts[child["status"]] += 1
-            else:
-                counts["working"] += 1
+        children, counts = _finalize_batch_locked(batch)
         status = batch["status"]
-        if status == "generating" and len(children) == batch["total"] and batch["total"]:
-            if counts["done"] + counts["error"] == batch["total"]:
-                status = "done" if not counts["error"] else "done_with_errors"
-                batch["status"], batch["finished"] = status, batch["finished"] or time.time()
         return {
             "id": batch["id"], "status": status, "char": batch["char"],
             "source_mode": batch["source_mode"], "source": batch["source"],
@@ -185,6 +454,7 @@ def snapshot(batch_id):
 def target_is_active(char, animation):
     with lock:
         for batch in batches.values():
+            _finalize_batch_locked(batch)
             if batch["char"] == char and batch["status"] not in ("done", "done_with_errors", "error"):
                 if any(item["name"] == animation for item in batch["animations"]):
                     return True
@@ -209,6 +479,25 @@ def run_grok(prompt, timeout):
         [GROK, "--permission-mode", "bypassPermissions", "--reasoning-effort", "medium", "-p", prompt],
         capture_output=True, text=True, timeout=timeout,
     )
+
+
+def publish_video(source, output):
+    """Validate and atomically publish a generated video as a real MP4."""
+    staged = output + ".{}.tmp.mp4".format(uuid.uuid4().hex[:8])
+    try:
+        if os.path.splitext(source)[1].lower() == ".mp4":
+            shutil.copy2(source, staged)
+        else:
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error", "-i", source,
+                "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                staged,
+            ], check=True)
+        video_metadata(staged)
+        os.replace(staged, output)
+    finally:
+        if os.path.exists(staged):
+            os.remove(staged)
 
 
 def publish_source(char, source):
@@ -280,9 +569,11 @@ def fail_job(job_id, message, grok_err=""):
         job = jobs.get(job_id, {})
     if job.get("batch_id"):
         batch_log(job["batch_id"], "{} failed: {}".format(pretty(job.get("anim", "animation")), message))
+        finalize_batch(job["batch_id"])
 
 
 def run_animation(job_id, params):
+    requested = None
     try:
         source = params["source"]
         if not os.path.isfile(source):
@@ -291,13 +582,14 @@ def run_animation(job_id, params):
         job_log(job_id, "generating video")
         os.makedirs(VS_DIR, exist_ok=True)
         output = os.path.join(VS_DIR, "{}_{}.mp4".format(params["char"], params["anim"]))
-        process = run_grok(video_prompt(source, output, params["action"], params["duration"]), 720)
+        requested = os.path.join(VS_DIR, ".generate-{}-{}.mp4".format(
+            make_id(params["anim"]), uuid.uuid4().hex[:6]))
+        process = run_grok(video_prompt(source, requested, params["action"], params["duration"]), 720)
         stderr = (process.stderr or "")[-1200:]
-        found = find_file(process.stdout, output, ("mp4", "webm", "mov"))
+        found = find_file(process.stdout, requested, ("mp4", "webm", "mov"))
         if not found:
             return fail_job(job_id, "video generation finished but did not create a video file", stderr)
-        if os.path.abspath(found) != os.path.abspath(output):
-            shutil.copy2(found, output)
+        publish_video(found, output)
 
         update_job(job_id, status="slicing", grok_err=stderr)
         job_log(job_id, "video ready; converting to a transparent sprite sheet")
@@ -312,10 +604,14 @@ def run_animation(job_id, params):
         with lock:
             batch_id = jobs[job_id]["batch_id"]
         batch_log(batch_id, "{} is ready as a sprite sheet".format(pretty(params["anim"])))
+        finalize_batch(batch_id)
     except subprocess.TimeoutExpired:
         fail_job(job_id, "generation timed out")
     except Exception as exc:
         fail_job(job_id, "error: {}".format(exc))
+    finally:
+        if requested and os.path.isfile(requested):
+            os.remove(requested)
 
 
 def run_batch(batch_id, params):
@@ -379,6 +675,24 @@ def image_ext(raw):
     return ""
 
 
+def png_metadata(raw):
+    """Decode enough of an uploaded PNG to reject corrupt or unsafe sheets."""
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.format != "PNG":
+                return None, "The sprite sheet must be a PNG image."
+            width, height = image.size
+            if width < 1 or height < 1:
+                return None, "The sprite sheet has invalid dimensions."
+            if (width > MAX_STUDIO_OUTPUT_DIMENSION or height > MAX_STUDIO_OUTPUT_DIMENSION
+                    or width * height > MAX_STUDIO_OUTPUT_PIXELS):
+                return None, "The sprite sheet is too large to process safely."
+            image.verify()
+            return (width, height), None
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        return None, "The PNG file is corrupt or incomplete."
+
+
 def parse_animations(rows):
     if not isinstance(rows, list) or not rows:
         return None, "Add at least one animation."
@@ -427,8 +741,69 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             return {}
 
-    def do_GET(self):
+    def video_response(self, request_path, send_body=True):
+        """Serve local videos with byte ranges so browser frame seeking works."""
+        relative = urllib.parse.unquote(request_path).lstrip("/")
+        path = project_path(relative)
+        if not path or not os.path.isfile(path):
+            self.send_error(404, "Video not found")
+            return
+        size = os.path.getsize(path)
+        start, end, code = 0, size - 1, 200
+        requested = self.headers.get("Range")
+        if requested:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", requested.strip())
+            if not match or (not match.group(1) and not match.group(2)):
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */{}".format(size))
+                self.end_headers()
+                return
+            if match.group(1):
+                start = int(match.group(1))
+                end = int(match.group(2)) if match.group(2) else size - 1
+            else:
+                length = min(size, int(match.group(2)))
+                start, end = size - length, size - 1
+            if start >= size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */{}".format(size))
+                self.end_headers()
+                return
+            end, code = min(end, size - 1), 206
+
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", self.guess_type(path))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Last-Modified", self.date_time_string(os.path.getmtime(path)))
+        if code == 206:
+            self.send_header("Content-Range", "bytes {}-{}/{}".format(start, end, size))
+        self.end_headers()
+        if not send_body:
+            return
+        try:
+            with open(path, "rb") as source:
+                source.seek(start)
+                remaining = length
+                while remaining:
+                    block = source.read(min(64 * 1024, remaining))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_HEAD(self):
         path = urllib.parse.urlparse(self.path).path
+        if path.lower().endswith((".mp4", ".webm", ".mov")):
+            return self.video_response(path, send_body=False)
+        return super().do_HEAD()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
         if path == "/":
             self.send_response(302)
             self.send_header("Location", "/website/")
@@ -436,8 +811,28 @@ class Handler(SimpleHTTPRequestHandler):
             return
         if path == "/api/health":
             return self.send_json({"ok": True})
+        if path.lower().endswith((".mp4", ".webm", ".mov")):
+            return self.video_response(path)
         if path == "/api/chars":
             return self.send_json(catalog())
+        if path == "/api/frame-studio":
+            query = urllib.parse.parse_qs(parsed.query)
+            char = identifier((query.get("char") or [""])[0])
+            animation = animation_name((query.get("anim") or [""])[0])
+            video = video_for(char, animation)
+            if not char or not animation or not video:
+                return self.send_json({"error": "No source video was found for this animation."}, 404)
+            try:
+                metadata = video_metadata(video)
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+                return self.send_json({"error": "Could not inspect the source video: {}".format(exc)}, 500)
+            metadata.update({
+                "char": char, "anim": animation, "video": rel(video),
+                "max_selected_frames": MAX_STUDIO_FRAMES,
+                "max_output_pixels": MAX_STUDIO_OUTPUT_PIXELS,
+                "max_output_dimension": MAX_STUDIO_OUTPUT_DIMENSION,
+            })
+            return self.send_json(metadata)
         if path == "/api/batches":
             with lock:
                 ids = sorted(batches, key=lambda item: batches[item]["created"], reverse=True)[:24]
@@ -460,6 +855,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self.create_batch()
         if path == "/api/import":
             return self.import_sheet()
+        if path == "/api/frame-studio/render":
+            return self.render_frame_studio()
+        if path == "/api/frame-studio/previews":
+            return self.frame_studio_previews()
         self.send_error(404, "Not Found")
 
     def upload(self):
@@ -521,23 +920,112 @@ class Handler(SimpleHTTPRequestHandler):
         raw = decode_data(data.get("data")) if data.get("data") else None
         if not raw or image_ext(raw) != ".png":
             return self.send_json({"error": "Provide a valid PNG sprite sheet."}, 400)
+        dimensions, image_error = png_metadata(raw)
+        if image_error:
+            return self.send_json({"error": image_error}, 400)
+
         def number(key, default):
-            try:
-                return max(1, int(data.get(key) or default))
-            except (TypeError, ValueError):
+            value = data.get(key)
+            if value in (None, ""):
                 return default
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
         frames, cols, rows = number("frames", 6), number("cols", 3), number("rows", 2)
+        if any(value is None or value < 1 for value in (frames, cols, rows)):
+            return self.send_json({"error": "Frames, columns, and rows must be positive whole numbers."}, 400)
+        if frames > MAX_IMPORTED_FRAMES or cols > MAX_IMPORTED_FRAMES or rows > MAX_IMPORTED_FRAMES:
+            return self.send_json({"error": "The imported grid is too large."}, 400)
+        if frames > cols * rows:
+            return self.send_json({"error": "The grid does not have enough cells for the frame count."}, 400)
+        if dimensions[0] % cols or dimensions[1] % rows:
+            return self.send_json({
+                "error": "PNG dimensions must divide evenly by the selected columns and rows."
+            }, 400)
+
         out_dir = os.path.join(VS_DIR, "sheets")
         os.makedirs(out_dir, exist_ok=True)
         output = os.path.join(out_dir, "{}_{}_{}_{}x{}_sheet.png".format(char, animation, frames, cols, rows))
-        with open(output, "wb") as file:
-            file.write(raw)
-        return self.send_json({"sheet": rel(output), "frames": frames, "cols": cols, "rows": rows})
+        staged = os.path.join(out_dir, ".import-{}-{}.png".format(make_id("sheet"), uuid.uuid4().hex[:6]))
+        try:
+            with open(staged, "wb") as file:
+                file.write(raw)
+            stem = "{}_{}".format(char, animation)
+            old_pattern = re.compile(r"^{}_\d+_\d+x\d+_sheet\.png$".format(re.escape(stem)), re.I)
+            with lock:
+                os.replace(staged, output)
+                for old in os.listdir(out_dir):
+                    old_path = os.path.join(out_dir, old)
+                    if old != os.path.basename(output) and old_pattern.match(old) and os.path.isfile(old_path):
+                        os.remove(old_path)
+        finally:
+            if os.path.exists(staged):
+                os.remove(staged)
+        return self.send_json({
+            "sheet": rel(output), "frames": frames, "cols": cols, "rows": rows,
+            "width": dimensions[0], "height": dimensions[1],
+        })
+
+    def render_frame_studio(self):
+        data = self.read_json()
+        char, animation = identifier(data.get("char")), animation_name(data.get("anim"))
+        video = video_for(char, animation)
+        if not char or not animation or not video:
+            return self.send_json({"error": "No source video was found for this animation."}, 404)
+        try:
+            metadata = video_metadata(video)
+            indices = studio_frame_indices(data, metadata)
+            default_cols = max(1, min(8, int(len(indices) ** 0.5 + 0.999)))
+            try:
+                cols = int(data.get("cols") or default_cols)
+            except (TypeError, ValueError):
+                cols = default_cols
+            if cols < 1 or cols > len(indices):
+                return self.send_json({"error": "Columns must be between 1 and the selected frame count."}, 400)
+            quality = studio_quality(data, metadata, len(indices), cols)
+            result = render_studio_sheet(
+                char, animation, video, indices, cols,
+                remove_green=data.get("key_green") is not False,
+                matte=quality["matte"], scale=quality["scale"], sharpen=quality["sharpen"],
+            )
+            with lock:
+                for job in jobs.values():
+                    if job.get("char") == char and job.get("anim") == animation and job.get("status") == "done":
+                        job["sheet"] = result["sheet"]
+                        job["log"].append("[{}] sheet rebuilt in Frame Studio".format(time.strftime("%H:%M:%S")))
+            return self.send_json(result)
+        except ValueError as exc:
+            return self.send_json({"error": str(exc)}, 400)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            return self.send_json({"error": "Could not build the sprite sheet: {}".format(exc)}, 500)
+
+    def frame_studio_previews(self):
+        data = self.read_json()
+        char, animation = identifier(data.get("char")), animation_name(data.get("anim"))
+        video = video_for(char, animation)
+        if not char or not animation or not video:
+            return self.send_json({"error": "No source video was found for this animation."}, 404)
+        try:
+            metadata = video_metadata(video)
+            indices = studio_frame_indices(data, metadata)
+            matte = str(data.get("matte") or "balanced")
+            if matte not in ("balanced", "preserve", "pixel"):
+                raise ValueError("Unknown edge-quality preset.")
+            remove_green = data.get("key_green") is not False
+            return self.send_json({
+                "previews": studio_previews(video, indices, remove_green=remove_green, matte=matte),
+                "transparent": remove_green,
+            })
+        except ValueError as exc:
+            return self.send_json({"error": str(exc)}, 400)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            return self.send_json({"error": "Could not preview the selected frames: {}".format(exc)}, 500)
 
 
 def main():
     print("Sprite Studio backend: http://{}:{}/website/".format(HOST, PORT))
-    print("API: POST /api/upload, POST /api/batches, GET /api/batches/<id>")
+    print("API: POST /api/upload, POST /api/batches, GET /api/frame-studio")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
 
 

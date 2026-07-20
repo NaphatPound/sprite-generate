@@ -295,6 +295,8 @@
       const rows = (batch.jobs || []).map((job) => {
         const video = job.video ? "<a href='" + pathUrl(job.video) + "' target='_blank' rel='noopener'>วิดีโอ</a>" : "";
         const sheet = job.sheet ? "<a href='" + pathUrl(job.sheet) + "' target='_blank' rel='noopener'>ชีต</a>" : "";
+        const studio = job.video
+          ? "<button type='button' data-studio-char='" + escapeHtml(job.char) + "' data-studio-anim='" + escapeHtml(job.anim) + "'>เลือกเฟรม</button>" : "";
         const open = job.sheet
           ? "<button type='button' data-open-char='" + escapeHtml(job.char) + "' data-open-anim='" + escapeHtml(job.anim) + "'>เปิดดู</button>" : "";
         const error = job.error ? "<div class='job-error'>" + escapeHtml(job.error) + "</div>" : "";
@@ -302,7 +304,7 @@
         return "<div class='job-row'>" +
           "<span class='status-indicator " + indicatorClass(job.status) + "'></span>" +
           "<div><div class='job-row-name'>" + escapeHtml(job.anim) + "</div><div class='job-row-sub'>" + escapeHtml(tail) + "</div></div>" +
-          "<div class='job-links'>" + video + sheet + open + "</div>" + error +
+          "<div class='job-links'>" + video + sheet + studio + open + "</div>" + error +
           "</div>";
       }).join("");
       const noJobs = !(batch.jobs || []).length
@@ -323,7 +325,13 @@
     try {
       const data = await request("/api/batches");
       let shouldRefreshGallery = false;
-      (data.batches || []).forEach((batch) => {
+      const incoming = data.batches || [];
+      const incomingIds = new Set(incoming.map((batch) => batch.id));
+      // A backend restart clears its in-memory queue. Remove stale cards instead
+      // of showing jobs that can never update again.
+      [...batches.keys()].forEach((id) => { if (!incomingIds.has(id)) batches.delete(id); });
+      [...seenDone.keys()].forEach((id) => { if (!incomingIds.has(id)) seenDone.delete(id); });
+      incoming.forEach((batch) => {
         batches.set(batch.id, batch);
         const done = (batch.summary && batch.summary.done) || 0;
         if (seenDone.has(batch.id) && done > seenDone.get(batch.id)) shouldRefreshGallery = true;
@@ -344,13 +352,14 @@
   async function openAnimation(char, animation) {
     try {
       if (window.refreshAll) await window.refreshAll();
-      if (window.selectChar) window.selectChar(char);
-      if (window.selectAnim) window.selectAnim(char + "_" + animation);
+      if (window.selectChar && window.selectChar(char) === false) throw new Error("ไม่พบตัวละครใน Gallery");
+      if (window.selectAnim && window.selectAnim(char + "_" + animation) === false) throw new Error("ไม่พบแอนิเมชันใน Gallery");
       const gallery = document.querySelector("#viewToggle [data-view='gallery']");
       if (gallery) gallery.click();
       G("jobsPanel").hidden = true;
     } catch (error) {
       console.warn("Could not open generated animation", error);
+      G("jobsPanel").hidden = false;
     }
   }
 
@@ -395,6 +404,12 @@
     G("addAnimRow").addEventListener("click", () => createRow({}));
     G("batchSubmit").addEventListener("click", submitBatch);
     G("jobsList").addEventListener("click", (event) => {
+      const studio = event.target.closest("[data-studio-char]");
+      if (studio && window.openFrameStudio) {
+        window.openFrameStudio(studio.dataset.studioChar, studio.dataset.studioAnim);
+        G("jobsPanel").hidden = true;
+        return;
+      }
       const button = event.target.closest("[data-open-char]");
       if (button) openAnimation(button.dataset.openChar, button.dataset.openAnim);
     });

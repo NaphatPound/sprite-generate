@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sprite Studio — Character Animation Workflow</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%AE%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -57,6 +58,7 @@
         <button id="playBtn" class="ctl primary">▶ เล่น</button>
         <button id="prevBtn" class="ctl" title="เฟรมก่อนหน้า">⏮</button>
         <button id="nextBtn" class="ctl" title="เฟรมถัดไป">⏭</button>
+        <button id="frameStudioBtn" class="ctl studio-launch" title="เลือกเฟรมจากวิดีโอและสร้างสไปรต์ชีตใหม่">✂ Frame Studio</button>
 
         <label class="ctl-label">เฟรม
           <input type="range" id="frameScrub" min="0" max="7" value="0" />
@@ -87,7 +89,7 @@
 
   <main id="graphView" class="view">
     <div class="graph-toolbar">
-      <span class="muted">ลาก node เพื่อจัดตำแหน่ง · ลากพื้นที่ว่างเพื่อเลื่อน · หมุนล้อเพื่อซูม · คลิก node เพื่อเปิดดูแอนิเมชัน</span>
+      <span class="muted">ลาก node เพื่อจัดตำแหน่ง · ลากพื้นที่ว่างเพื่อเลื่อน · หมุนล้อเพื่อซูม · คลิก node เพื่อเลือกและเปิดแถบเครื่องมือ</span>
       <div class="seg">
         <button id="resetLayout">⟳ จัดใหม่</button>
         <button id="fitGraph">⛶ พอดีจอ</button>
@@ -99,6 +101,34 @@
         <svg id="edges" xmlns="http://www.w3.org/2000/svg"></svg>
         <div id="nodes"></div>
       </div>
+      <aside id="graphNodeTools" class="graph-node-tools" aria-labelledby="graphNodeToolTitle" hidden>
+        <div class="graph-node-tools-head">
+          <div>
+            <h3 id="graphNodeToolTitle">เลือกโน้ต</h3>
+            <p id="graphNodeToolMeta">—</p>
+          </div>
+          <button id="graphNodeToolClose" type="button" aria-label="ปิดเครื่องมือโน้ต">×</button>
+        </div>
+        <div class="graph-node-playback">
+          <button id="graphNodePrev" class="ctl" type="button" title="เฟรมก่อนหน้า">⏮</button>
+          <button id="graphNodePlay" class="ctl primary" type="button">▶ เล่น</button>
+          <button id="graphNodeNext" class="ctl" type="button" title="เฟรมถัดไป">⏭</button>
+          <label class="graph-node-loop"><input id="graphNodeLoop" type="checkbox" checked /> วนซ้ำ</label>
+        </div>
+        <label class="graph-node-slider">เฟรม
+          <input id="graphNodeFrame" type="range" min="0" max="1" value="0" />
+          <output id="graphNodeFrameValue">1/1</output>
+        </label>
+        <label class="graph-node-slider">FPS
+          <input id="graphNodeFps" type="range" min="1" max="30" value="10" />
+          <output id="graphNodeFpsValue">10</output>
+        </label>
+        <div class="graph-node-actions">
+          <button id="graphNodeOpen" class="ctl" type="button">เปิดใน Gallery</button>
+          <button id="graphNodeStudio" class="ctl studio-launch" type="button">✂ Frame Studio</button>
+          <button id="graphNodeConnect" class="ctl" type="button">🔗 เชื่อมจากโน้ตนี้</button>
+        </div>
+      </aside>
     </div>
   </main>
 
@@ -205,6 +235,162 @@
     </section>
   </div>
 
+  <div class="modal-overlay" id="studioModal" hidden>
+    <section class="modal frame-studio-modal" role="dialog" aria-modal="true" aria-labelledby="studioTitle">
+      <div class="modal-header">
+        <div>
+          <h3 id="studioTitle">Frame Studio</h3>
+          <p id="studioSubtitle">เลือกจังหวะที่ดีที่สุดจากวิดีโอ แล้วเรียงเป็นสไปรต์ชีต</p>
+        </div>
+        <button id="studioClose" class="icon-button" type="button" aria-label="ปิด">×</button>
+      </div>
+
+      <div id="studioLoading" class="studio-loading">กำลังอ่านข้อมูลเฟรมจากวิดีโอ…</div>
+
+      <div id="studioWorkspace" hidden>
+        <div class="studio-grid">
+          <section class="studio-player-card">
+            <div class="studio-video-wrap">
+              <video id="studioVideo" preload="auto" playsinline muted></video>
+              <span id="studioFrameBadge" class="studio-frame-badge">เฟรม 1</span>
+            </div>
+
+            <div class="studio-video-view-controls">
+              <span>มุมมองวิดีโอ</span>
+              <button id="studioVideoFit" type="button">พอดีจอ</button>
+              <label aria-label="ซูมวิดีโอ">
+                <span aria-hidden="true">−</span>
+                <input id="studioVideoZoom" type="range" min="50" max="200" step="5" value="100" />
+                <span aria-hidden="true">＋</span>
+              </label>
+              <output id="studioVideoZoomValue">100%</output>
+            </div>
+
+            <input id="studioScrub" class="studio-scrub" type="range" min="0" value="0" aria-label="ตำแหน่งเฟรมในวิดีโอ" />
+            <div id="studioRangeOverview" class="studio-range-overview" aria-label="ช่วงเฟรมที่เลือกในวิดีโอ"></div>
+            <div class="studio-player-controls">
+              <button id="studioPrev" class="ctl" type="button">← 1 เฟรม</button>
+              <button id="studioPlay" class="ctl" type="button">▶ เล่น</button>
+              <button id="studioNext" class="ctl" type="button">1 เฟรม →</button>
+              <button id="studioAdd" class="ctl primary" type="button">＋ เลือกเฟรมนี้</button>
+            </div>
+            <div id="studioVideoMeta" class="studio-video-meta"></div>
+          </section>
+
+          <section class="studio-pick-card">
+            <div class="studio-mode-tabs" id="studioModeTabs">
+              <button type="button" data-studio-mode="interval" class="active">เลือกทุก N เฟรม</button>
+              <button type="button" data-studio-mode="manual">เลือกเองทีละเฟรม</button>
+            </div>
+
+            <div id="studioIntervalPane" class="studio-mode-pane">
+              <p class="studio-help">ลากหัวจับซ้าย–ขวาเพื่อเลือกช่วงเฟรมได้ทันที หรือคลิกบนรางเพื่อย้ายหัวจับที่ใกล้ที่สุด เพิ่มหลายช่วงได้ เช่น 10–20 และ 80–90</p>
+              <div class="studio-range-heading">
+                <strong>ช่วงเฟรมที่ใช้</strong>
+                <button id="studioAddRange" class="ctl studio-add-range" type="button">＋ เพิ่มช่วง</button>
+              </div>
+              <div id="studioRangeList" class="studio-range-list"></div>
+              <div class="studio-presets" id="studioPresets" aria-label="จำนวนเฟรมแนะนำ">
+                <span>เลือกเร็ว:</span>
+                <button type="button" data-studio-count="6">6 ภาพ</button>
+                <button type="button" data-studio-count="8">8 ภาพ</button>
+                <button type="button" data-studio-count="12">12 ภาพ</button>
+              </div>
+              <button id="studioApplyInterval" class="ctl primary" type="button">ใช้ทุกช่วงที่กำหนด</button>
+            </div>
+
+            <div id="studioManualPane" class="studio-mode-pane" hidden>
+              <p class="studio-help">เลื่อน timeline หรือใช้ปุ่มทีละเฟรม เมื่อเจอท่าที่ต้องการให้กด “เลือกเฟรมนี้” เฟรมที่เลือกแล้วสามารถเรียงใหม่หรือลบได้ด้านล่าง</p>
+              <div class="studio-manual-tip">เคล็ดลับ: เลือก pose หลักของท่าให้ครบก่อน แล้วค่อยเพิ่มเฟรมเชื่อมระหว่าง pose เพื่อให้การเคลื่อนไหวลื่นขึ้น</div>
+            </div>
+
+            <div class="studio-output-settings">
+              <label>จำนวนคอลัมน์
+                <input id="studioCols" type="number" min="1" value="4" />
+              </label>
+              <label class="check"><input id="studioKeyGreen" type="checkbox" checked /> ลบพื้นหลังสีเขียว</label>
+            </div>
+
+            <section class="studio-quality-card" aria-labelledby="studioQualityTitle">
+              <div class="studio-quality-head">
+                <div>
+                  <h4 id="studioQualityTitle">คุณภาพภาพและขอบ</h4>
+                  <p>ประมวลผลเหมือนกันทุกเฟรม เพื่อให้แอนิเมชันไม่กระพริบ</p>
+                </div>
+                <span class="studio-local-badge">ทำงานในเครื่อง</span>
+              </div>
+              <div class="studio-quality-fields">
+                <label>ขอบโปร่งใส
+                  <select id="studioMatte">
+                    <option value="balanced" selected>ขอบเนียน (แนะนำ)</option>
+                    <option value="preserve">รักษาสีเขียวในตัวละคร</option>
+                    <option value="pixel">ขอบคมสำหรับ Pixel art</option>
+                  </select>
+                </label>
+                <label>ขยายภาพ
+                  <select id="studioScale">
+                    <option value="1" selected>1× ขนาดเดิม (เร็ว)</option>
+                    <option value="2">2× รายละเอียดชัดขึ้น</option>
+                    <option value="4">4× สำหรับงานขนาดใหญ่</option>
+                  </select>
+                </label>
+                <label>เพิ่มความคม
+                  <select id="studioSharpen">
+                    <option value="none">ไม่เพิ่ม</option>
+                    <option value="gentle" selected>นุ่มนวล (แนะนำ)</option>
+                    <option value="crisp">คมชัด</option>
+                  </select>
+                </label>
+              </div>
+              <div id="studioQualityEstimate" class="studio-quality-estimate" aria-live="polite"></div>
+            </section>
+          </section>
+        </div>
+
+        <section class="studio-selection-card">
+          <div class="studio-selection-head">
+            <div>
+              <h4>เฟรมที่เลือก <span id="studioSelectionCount">0</span></h4>
+              <p>ลำดับจากซ้ายไปขวาคือลำดับการเล่นในสไปรต์ชีต</p>
+            </div>
+            <button id="studioClear" class="ctl" type="button">ล้างทั้งหมด</button>
+          </div>
+          <div class="studio-selection-layout">
+            <div id="studioFrames" class="studio-frame-list"></div>
+            <aside class="studio-preview-panel" aria-labelledby="studioPreviewTitle">
+              <div class="studio-preview-head">
+                <div>
+                  <h5 id="studioPreviewTitle">พรีวิวสไปรต์</h5>
+                  <span id="studioPreviewLabel">ยังไม่มีเฟรม</span>
+                </div>
+                <label class="studio-preview-loop"><input id="studioPreviewLoop" type="checkbox" checked /> วนซ้ำ</label>
+              </div>
+              <div class="studio-preview-canvas-wrap">
+                <canvas id="studioSpritePreview" width="480" height="300"></canvas>
+              </div>
+              <div class="studio-preview-controls">
+                <button id="studioPreviewPrev" class="ctl" type="button" aria-label="เฟรมก่อนหน้า">←</button>
+                <button id="studioPreviewPlay" class="ctl primary" type="button">▶ เล่น</button>
+                <button id="studioPreviewNext" class="ctl" type="button" aria-label="เฟรมถัดไป">→</button>
+              </div>
+              <label class="studio-preview-fps">ความเร็ว
+                <input id="studioPreviewFps" type="range" min="1" max="30" value="10" />
+                <output id="studioPreviewFpsValue">10 fps</output>
+              </label>
+            </aside>
+          </div>
+        </section>
+
+        <div id="studioStatus" class="gen-status" aria-live="polite"></div>
+        <div class="modal-actions studio-actions">
+          <button id="studioSave" class="ctl primary" type="button">สร้างและปรับคุณภาพสไปรต์ชีต</button>
+          <button id="studioOpenGallery" class="ctl" type="button" hidden>เปิดดูใน Gallery</button>
+          <button id="studioCloseSecondary" class="ctl" type="button">ปิด</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
   <aside id="jobsPanel" class="jobs-panel" aria-label="สถานะงานสร้าง" hidden>
     <div class="jobs-header">
       <div>
@@ -218,6 +404,7 @@
 
   <script src="manifest.js"></script>
   <script src="app.js"></script>
+  <script src="frame-studio.js"></script>
   <script src="generate.js"></script>
 </body>
 </html>

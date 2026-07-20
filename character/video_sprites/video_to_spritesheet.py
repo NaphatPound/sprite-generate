@@ -16,7 +16,16 @@ import os
 import subprocess
 import shutil
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
+
+
+CHROMA_PRESETS = {
+    # Start fading before the old binary threshold, but only make strongly
+    # green pixels fully transparent. This keeps antialiased hair/cloth edges.
+    "balanced": {"green": (78.0, 170.0), "dominance": (28.0, 118.0)},
+    # Safer when the subject itself contains green. Some green fringe may remain.
+    "preserve": {"green": (112.0, 205.0), "dominance": (58.0, 150.0)},
+}
 
 
 def probe_duration(video: str) -> float:
@@ -30,7 +39,14 @@ def probe_duration(video: str) -> float:
 
 def extract_frames(video: str, frames_dir: str, n: int, duration: float):
     """Extract n evenly-spaced frames across the video."""
+    if n < 1:
+        raise ValueError("Frame count must be at least 1.")
     os.makedirs(frames_dir, exist_ok=True)
+    # A previous run may have produced more frames. Leaving those PNGs in the
+    # output folder silently mixes stale frames into the next sprite sheet.
+    for name in os.listdir(frames_dir):
+        if name.startswith("frame_") and name.endswith(".png"):
+            os.remove(os.path.join(frames_dir, name))
     # fps so that exactly n frames fall within `duration` seconds
     fps = n / max(duration, 0.1)
     # offset slightly so we don't grab a black first frame
@@ -47,17 +63,99 @@ def extract_frames(video: str, frames_dir: str, n: int, duration: float):
     return files
 
 
-def key_green(im: Image.Image) -> Image.Image:
-    """Chroma-key bright saturated green -> transparent, despill edges."""
-    arr = np.array(im.convert("RGBA"), dtype=np.int16)
-    r, g, b, a = arr[..., 0], arr[..., 1], arr[..., 2], arr[..., 3]
-    gd = g - np.maximum(r, b)
-    key = (g > 120) & (gd > 60)
-    a[key] = 0
-    spill = gd > 15
-    g[spill] = np.maximum(r[spill], b[spill])
-    arr[..., 1], arr[..., 3] = g, a
-    return Image.fromarray(arr.astype(np.uint8), "RGBA")
+def _smoothstep(values, low, high):
+    amount = np.clip((values - low) / max(0.001, high - low), 0.0, 1.0)
+    return amount * amount * (3.0 - 2.0 * amount)
+
+
+def key_green(im: Image.Image, matte="balanced") -> Image.Image:
+    """Turn chroma green into a soft alpha matte and neutralize edge spill.
+
+    ``balanced`` is intended for AI-generated green-screen animation.  The
+    ``preserve`` preset is less aggressive for subjects containing green, while
+    ``pixel`` keeps a hard edge for deliberately pixelated artwork.
+    """
+    arr = np.asarray(im.convert("RGBA"), dtype=np.float32).copy()
+    r, g, b, alpha = (arr[..., channel] for channel in range(4))
+    dominance = g - np.maximum(r, b)
+
+    if matte == "pixel":
+        strength = ((g > 120.0) & (dominance > 60.0)).astype(np.float32)
+    else:
+        preset = CHROMA_PRESETS.get(matte, CHROMA_PRESETS["balanced"])
+        green_strength = _smoothstep(g, *preset["green"])
+        dominance_strength = _smoothstep(dominance, *preset["dominance"])
+        # A geometric mean gives mixed foreground/background edge pixels a
+        # gradual alpha value instead of deleting the whole pixel.
+        strength = np.sqrt(green_strength * dominance_strength)
+
+    original_alpha = alpha / 255.0
+    new_alpha = original_alpha * (1.0 - strength)
+
+    # Reduce chroma spill only in pixels that belong to the calculated matte.
+    # Keeping this tied to matte strength protects intentional green details.
+    neutral_green = np.maximum(r, b)
+    despill = np.clip(strength * 1.18, 0.0, 1.0)
+    arr[..., 1] = g * (1.0 - despill) + neutral_green * despill
+    arr[..., 3] = np.clip(new_alpha * 255.0, 0.0, 255.0)
+
+    # Transparent green RGB must not bleed back in during later resampling.
+    transparent = new_alpha <= (1.0 / 255.0)
+    arr[transparent, :3] = 0.0
+    return Image.fromarray(np.clip(arr, 0.0, 255.0).astype(np.uint8), "RGBA")
+
+
+def resize_rgba_premultiplied(im: Image.Image, size) -> Image.Image:
+    """Resize RGBA without dark/green halos around translucent edges."""
+    source = np.asarray(im.convert("RGBA"), dtype=np.float32)
+    alpha = source[..., 3] / 255.0
+    premultiplied = source[..., :3] * alpha[..., None]
+
+    def resized(channel):
+        image = Image.fromarray(channel.astype(np.float32), "F")
+        return np.asarray(image.resize(size, Image.Resampling.LANCZOS), dtype=np.float32)
+
+    target_alpha = np.clip(resized(alpha), 0.0, 1.0)
+    target_rgb = np.stack([resized(premultiplied[..., channel]) for channel in range(3)], axis=-1)
+    target_rgb = np.divide(
+        target_rgb,
+        target_alpha[..., None],
+        out=np.zeros_like(target_rgb),
+        where=target_alpha[..., None] > 0.001,
+    )
+    output = np.dstack((np.clip(target_rgb, 0.0, 255.0), target_alpha * 255.0))
+    return Image.fromarray(output.astype(np.uint8), "RGBA")
+
+
+def enhance_frame(im: Image.Image, scale=1, sharpen="gentle") -> Image.Image:
+    """Deterministically upscale and sharpen a frame while preserving alpha."""
+    try:
+        scale = int(scale)
+    except (TypeError, ValueError):
+        scale = 1
+    if scale not in (1, 2, 4):
+        raise ValueError("Enhancement scale must be 1, 2, or 4.")
+
+    image = im.convert("RGBA")
+    if scale > 1:
+        image = resize_rgba_premultiplied(image, (image.width * scale, image.height * scale))
+    if sharpen not in ("none", "gentle", "crisp"):
+        raise ValueError("Unknown sharpening preset.")
+    if sharpen == "none":
+        return image
+
+    rgba = np.asarray(image, dtype=np.float32)
+    base_rgb = Image.fromarray(rgba[..., :3].astype(np.uint8), "RGB")
+    settings = {
+        "gentle": {"radius": 1.05, "percent": 105, "threshold": 3},
+        "crisp": {"radius": 1.35, "percent": 175, "threshold": 2},
+    }[sharpen]
+    sharp_rgb = np.asarray(base_rgb.filter(ImageFilter.UnsharpMask(**settings)), dtype=np.float32)
+    # Fade sharpening out at translucent edges to prevent bright/dark halos.
+    edge_weight = np.clip((rgba[..., 3] / 255.0 - 0.18) / 0.72, 0.0, 1.0)[..., None]
+    output_rgb = rgba[..., :3] + (sharp_rgb - rgba[..., :3]) * edge_weight
+    output = np.dstack((np.clip(output_rgb, 0.0, 255.0), rgba[..., 3]))
+    return Image.fromarray(output.astype(np.uint8), "RGBA")
 
 
 def main():
@@ -69,6 +167,10 @@ def main():
     ap.add_argument("--key-green", action="store_true")
     ap.add_argument("--frames-dir", default=None)
     args = ap.parse_args()
+    if args.frames < 1:
+        ap.error("--frames must be at least 1")
+    if args.cols < 1:
+        ap.error("--cols must be at least 1")
 
     frames_dir = args.frames_dir or os.path.join(
         os.path.dirname(args.out_sheet) or ".", "frames",
@@ -94,7 +196,7 @@ def main():
     sheet = Image.new("RGBA", (w * args.cols, h * rows), (0, 0, 0, 0))
     for i, im in enumerate(imgs):
         cx, cy = (i % args.cols) * w, (i // args.cols) * h
-        sheet.paste(im, (cx + (w - im.width) // 2, cy + (h - im.height)), im)
+        sheet.alpha_composite(im, (cx + (w - im.width) // 2, cy + (h - im.height)))
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out_sheet)), exist_ok=True)
     sheet.save(args.out_sheet)

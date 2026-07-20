@@ -17,7 +17,9 @@ Usage:  python slice_all.py [--force]
 import argparse
 import glob
 import os
+import re
 import sys
+import uuid
 
 from PIL import Image
 
@@ -69,10 +71,21 @@ def slice_one(video, force=False):
     for i, im in enumerate(imgs[:frames]):
         cx = (i % cols) * w
         cy = (i // cols) * h
-        sheet.paste(im, (cx + (w - im.width) // 2, cy + (h - im.height)), im)
+        sheet.alpha_composite(im, (cx + (w - im.width) // 2, cy + (h - im.height)))
 
     os.makedirs(SHEETS_DIR, exist_ok=True)
-    sheet.save(out)
+    staged = out + ".{}.tmp.png".format(uuid.uuid4().hex[:8])
+    try:
+        sheet.save(staged)
+        os.replace(staged, out)
+    finally:
+        if os.path.exists(staged):
+            os.remove(staged)
+    old_pattern = re.compile(r"^{}_\d+_\d+x\d+_sheet\.png$".format(re.escape(stem)), re.I)
+    for old in os.listdir(SHEETS_DIR):
+        old_path = os.path.join(SHEETS_DIR, old)
+        if old != os.path.basename(out) and old_pattern.match(old) and os.path.isfile(old_path):
+            os.remove(old_path)
     print(f"  sliced: {os.path.basename(out)}  {sheet.size}  ({len(imgs)} frames)")
 
 
